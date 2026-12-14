@@ -1347,11 +1347,23 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
         sb.AppendLine("    public sealed class SourceGeneratedMediator : global::MediatorLite.IMediator");
         sb.AppendLine("    {");
         sb.AppendLine("        private readonly IServiceProvider _sp;");
+        if (!assemblyDefaults.LoggingDisabled)
+        {
+            sb.AppendLine("        private readonly global::Microsoft.Extensions.Logging.ILogger<global::MediatorLite.IMediator> _logger;");
+            sb.AppendLine("        private static readonly global::System.Action<global::Microsoft.Extensions.Logging.ILogger, string, global::System.Exception?> __logSendingRequest = global::Microsoft.Extensions.Logging.LoggerMessage.Define<string>(global::Microsoft.Extensions.Logging.LogLevel.Debug, new global::Microsoft.Extensions.Logging.EventId(0), \"Sending request {RequestType}\");");
+            sb.AppendLine("        private static readonly global::System.Action<global::Microsoft.Extensions.Logging.ILogger, string, global::System.Exception?> __logRequestHandledSuccessfully = global::Microsoft.Extensions.Logging.LoggerMessage.Define<string>(global::Microsoft.Extensions.Logging.LogLevel.Debug, new global::Microsoft.Extensions.Logging.EventId(0), \"Request {RequestType} handled successfully\");");
+            sb.AppendLine("        private static readonly global::System.Action<global::Microsoft.Extensions.Logging.ILogger, string, global::System.Exception?> __logPublishingNotification = global::Microsoft.Extensions.Logging.LoggerMessage.Define<string>(global::Microsoft.Extensions.Logging.LogLevel.Debug, new global::Microsoft.Extensions.Logging.EventId(0), \"Publishing notification {NotificationType}\");");
+            sb.AppendLine("        private static readonly global::System.Action<global::Microsoft.Extensions.Logging.ILogger, string, global::System.Exception?> __logNotificationPublishedSuccessfully = global::Microsoft.Extensions.Logging.LoggerMessage.Define<string>(global::Microsoft.Extensions.Logging.LogLevel.Debug, new global::Microsoft.Extensions.Logging.EventId(0), \"Notification {NotificationType} published successfully\");");
+        }
         sb.AppendLine();
         sb.AppendLine("        /// <summary>Creates the mediator bound to the resolving scope's service provider.</summary>");
         sb.AppendLine("        public SourceGeneratedMediator(IServiceProvider serviceProvider)");
         sb.AppendLine("        {");
         sb.AppendLine("            _sp = serviceProvider;");
+        if (!assemblyDefaults.LoggingDisabled)
+        {
+            sb.AppendLine("            _logger = serviceProvider.GetRequiredService<global::Microsoft.Extensions.Logging.ILogger<global::MediatorLite.IMediator>>();");
+        }
         sb.AppendLine("        }");
         sb.AppendLine();
 
@@ -1629,14 +1641,15 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
 
         if (loggingEnabled)
         {
-            sb.AppendLine("            var __logger = _sp.GetRequiredService<global::Microsoft.Extensions.Logging.ILogger<global::MediatorLite.IMediator>>();");
-            sb.AppendLine($"            __logger.LogDebug(\"Sending request {{RequestType}}\", \"{simpleRequest}\");");
+            sb.AppendLine($"            if (_logger.IsEnabled(global::Microsoft.Extensions.Logging.LogLevel.Debug)) __logSendingRequest(_logger, \"{simpleRequest}\", null);");
         }
         if (tracingEnabled)
         {
-            sb.AppendLine("            using var __activity = global::MediatorLite.Diagnostics.MediatorActivitySource.Source.StartActivity(");
+            sb.AppendLine("            using var __activity = global::MediatorLite.Diagnostics.MediatorActivitySource.Source.HasListeners()");
+            sb.AppendLine("                ? global::MediatorLite.Diagnostics.MediatorActivitySource.Source.StartActivity(");
             sb.AppendLine($"                \"{ActivityNameSendRequest} {simpleRequest}\",");
-            sb.AppendLine("                global::System.Diagnostics.ActivityKind.Internal);");
+            sb.AppendLine("                    global::System.Diagnostics.ActivityKind.Internal)");
+            sb.AppendLine("                : null;");
             sb.AppendLine($"            __activity?.SetTag(global::MediatorLite.Diagnostics.MediatorActivitySource.Tags.RequestType, \"{fullRequest}\");");
             sb.AppendLine($"            __activity?.SetTag(global::MediatorLite.Diagnostics.MediatorActivitySource.Tags.ResponseType, \"{fullResponse}\");");
         }
@@ -1647,7 +1660,7 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
         sb.AppendLine($"                var result = await {BuildPipelineExpression()}.ConfigureAwait(false);");
         if (loggingEnabled)
         {
-            sb.AppendLine($"                __logger.LogDebug(\"Request {{RequestType}} handled successfully\", \"{simpleRequest}\");");
+            sb.AppendLine($"                if (_logger.IsEnabled(global::Microsoft.Extensions.Logging.LogLevel.Debug)) __logRequestHandledSuccessfully(_logger, \"{simpleRequest}\", null);");
         }
         sb.AppendLine("                return result;");
         sb.AppendLine("            }");
@@ -1660,7 +1673,7 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
         }
         if (loggingEnabled)
         {
-            sb.AppendLine($"                __logger.LogError(__ex, \"Error handling request {{RequestType}}\", \"{simpleRequest}\");");
+            sb.AppendLine($"                _logger.LogError(__ex, \"Error handling request {{RequestType}}\", \"{simpleRequest}\");");
         }
         sb.AppendLine("                throw;");
         sb.AppendLine("            }");
@@ -1712,7 +1725,7 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
                 // handler, bypassing the wrapper's post-body success log — so the success log
                 // statement is passed in and emitted before each early return instead.
                 var successLogStatement = loggingEnabled
-                    ? $"__logger.LogDebug(\"Notification {{NotificationType}} published successfully\", \"{simpleNotification}\");"
+                    ? $"if (_logger.IsEnabled(global::Microsoft.Extensions.Logging.LogLevel.Debug)) __logNotificationPublishedSuccessfully(_logger, \"{simpleNotification}\", null);"
                     : null;
                 GenerateStopOnFirstNotificationExecution(sb, notificationType, handlers, errorStrategy, successLogStatement);
             }
@@ -1747,14 +1760,15 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
         {
             if (loggingEnabled)
             {
-                sb.AppendLine("            var __logger = _sp.GetRequiredService<global::Microsoft.Extensions.Logging.ILogger<global::MediatorLite.IMediator>>();");
-                sb.AppendLine($"            __logger.LogDebug(\"Publishing notification {{NotificationType}}\", \"{simpleNotification}\");");
+                sb.AppendLine($"            if (_logger.IsEnabled(global::Microsoft.Extensions.Logging.LogLevel.Debug)) __logPublishingNotification(_logger, \"{simpleNotification}\", null);");
             }
             if (tracingEnabled)
             {
-                sb.AppendLine("            using var __activity = global::MediatorLite.Diagnostics.MediatorActivitySource.Source.StartActivity(");
+                sb.AppendLine("            using var __activity = global::MediatorLite.Diagnostics.MediatorActivitySource.Source.HasListeners()");
+                sb.AppendLine("                ? global::MediatorLite.Diagnostics.MediatorActivitySource.Source.StartActivity(");
                 sb.AppendLine($"                \"{ActivityNamePublishNotification} {simpleNotification}\",");
-                sb.AppendLine("                global::System.Diagnostics.ActivityKind.Internal);");
+                sb.AppendLine("                    global::System.Diagnostics.ActivityKind.Internal)");
+                sb.AppendLine("                : null;");
                 sb.AppendLine($"            __activity?.SetTag(global::MediatorLite.Diagnostics.MediatorActivitySource.Tags.NotificationType, \"{fullNotification}\");");
             }
             sb.AppendLine();
@@ -1764,7 +1778,7 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
             EmitStrategyBody();
             if (loggingEnabled)
             {
-                sb.AppendLine($"                __logger.LogDebug(\"Notification {{NotificationType}} published successfully\", \"{simpleNotification}\");");
+                sb.AppendLine($"                if (_logger.IsEnabled(global::Microsoft.Extensions.Logging.LogLevel.Debug)) __logNotificationPublishedSuccessfully(_logger, \"{simpleNotification}\", null);");
             }
             sb.AppendLine("            }");
             sb.AppendLine("            catch (global::System.Exception __ex)");
@@ -1776,7 +1790,7 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
             }
             if (loggingEnabled)
             {
-                sb.AppendLine($"                __logger.LogError(__ex, \"Error publishing notification {{NotificationType}}\", \"{simpleNotification}\");");
+                sb.AppendLine($"                _logger.LogError(__ex, \"Error publishing notification {{NotificationType}}\", \"{simpleNotification}\");");
             }
             sb.AppendLine("                throw;");
             sb.AppendLine("            }");
