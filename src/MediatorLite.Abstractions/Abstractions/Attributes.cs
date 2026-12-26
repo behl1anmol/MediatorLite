@@ -86,6 +86,25 @@ public enum NotificationErrorStrategy
 }
 
 /// <summary>
+/// Mediator lifetime attribute denoting the type od registration for the mediator and handlers.
+/// </summary>
+public enum MediatorLifetime
+{
+    /// <summary>
+    /// 
+    /// </summary>
+    Transient,
+    /// <summary>
+    /// 
+    /// </summary>
+    Scoped,
+    /// <summary>
+    /// 
+    /// </summary>
+    Singleton
+}
+
+/// <summary>
 /// Specifies the execution order of a notification handler.
 /// </summary>
 /// <remarks>
@@ -276,3 +295,16 @@ public sealed class DisableMediatorLoggingAttribute : Attribute { }
 /// </remarks>
 [AttributeUsage(AttributeTargets.Assembly, AllowMultiple = false, Inherited = false)]
 public sealed class DisableMediatorTracingAttribute : Attribute { }
+
+/// <summary>
+/// 
+/// </summary>
+/// <param name="lifetime"></param>
+[AttributeUsage(AttributeTargets.Assembly, AllowMultiple = false, Inherited = false)]
+public sealed class MediatorLifetimeAttribute(MediatorLifetime lifetime) : Attribute
+{
+    /// <summary>
+    /// 
+    /// </summary>
+    public MediatorLifetime Lifetime { get; } =  lifetime;
+}
