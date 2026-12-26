@@ -591,10 +591,97 @@ public class SourceGeneratorDriverTests
             .Select(t => t.ToString())
             .Single(t => t.Contains("class SourceGeneratedMediator"));
 
-        mediator.Should().Contain("LogDebug",
-            "a foreign DisableMediatorLoggingAttribute must not disable generated logging");
+        mediator.Should().Contain("LoggerMessage.Define",
+            "a foreign DisableMediatorLoggingAttribute must not disable generated logging")
+            .And.Contain("LogLevel.Debug",
+                "a foreign DisableMediatorLoggingAttribute must not disable generated debug logging")
+            .And.Contain("__logSendingRequest",
+                "a foreign DisableMediatorLoggingAttribute must not omit generated request log delegates");
         mediator.Should().NotContain("vt1",
             "a foreign NotificationExecutionAttribute must not switch the event to Parallel");
+
+        AssertGeneratedOutputCompiles(updatedCompilation);
+    }
+
+    [Fact]
+    public void DisableMediatorLogging_OmitsLoggerAndDelegates_KeepsTracing()
+    {
+        const string disableLoggingSource = "[assembly: MediatorLite.DisableMediatorLogging]";
+
+        var (runResult, updatedCompilation) = RunGeneratorAndUpdateCompilation(HandlerSource, disableLoggingSource);
+
+        var mediator = runResult.GeneratedTrees
+            .Select(t => t.ToString())
+            .Single(t => t.Contains("class SourceGeneratedMediator"));
+
+        mediator.Should().NotContain("_logger",
+            "[assembly: DisableMediatorLogging] must omit the logger field and calls");
+        mediator.Should().NotContain("GetRequiredService<global::Microsoft.Extensions.Logging.ILogger",
+            "[assembly: DisableMediatorLogging] must not resolve ILogger from DI");
+        mediator.Should().NotContain("LoggerMessage.Define",
+            "[assembly: DisableMediatorLogging] must omit generated LoggerMessage delegates");
+        mediator.Should().Contain("StartActivity",
+            "disabling logging must keep tracing emissions intact");
+
+        AssertGeneratedOutputCompiles(updatedCompilation);
+    }
+
+    [Fact]
+    public void RequestOnlyAssembly_EmitsOnlyRequestLogDelegates()
+    {
+        var (runResult, updatedCompilation) = RunGeneratorAndUpdateCompilation(HandlerSource);
+
+        var mediator = runResult.GeneratedTrees
+            .Select(t => t.ToString())
+            .Single(t => t.Contains("class SourceGeneratedMediator"));
+
+        mediator.Should().Contain("__logSendingRequest",
+            "request handlers require the sending-request log delegate")
+            .And.Contain("__logRequestHandledSuccessfully",
+                "request handlers require the request-handled log delegate");
+        mediator.Should().NotContain("__logPublishingNotification",
+            "assemblies with no notification handlers must not emit the publishing-notification log delegate")
+            .And.NotContain("__logNotificationPublishedSuccessfully",
+                "assemblies with no notification handlers must not emit the notification-published log delegate");
+        mediator.Should().Contain("SkipEnabledCheck = true",
+            "generated LoggerMessage delegates must skip redundant enabled checks");
+
+        AssertGeneratedOutputCompiles(updatedCompilation);
+    }
+
+    [Fact]
+    public void NotificationOnlyAssembly_EmitsOnlyNotificationLogDelegates()
+    {
+        const string notificationSource = """
+            using MediatorLite;
+
+            namespace DriverTests;
+
+            public record PingEvent(int Value) : INotification;
+
+            public sealed class PingEventHandler : INotificationHandler<PingEvent>
+            {
+                public ValueTask HandleAsync(PingEvent notification, CancellationToken cancellationToken = default)
+                    => ValueTask.CompletedTask;
+            }
+            """;
+
+        var (runResult, updatedCompilation) = RunGeneratorAndUpdateCompilation(notificationSource);
+
+        var mediator = runResult.GeneratedTrees
+            .Select(t => t.ToString())
+            .Single(t => t.Contains("class SourceGeneratedMediator"));
+
+        mediator.Should().Contain("__logPublishingNotification",
+            "notification handlers require the publishing-notification log delegate")
+            .And.Contain("__logNotificationPublishedSuccessfully",
+                "notification handlers require the notification-published log delegate");
+        mediator.Should().NotContain("__logSendingRequest",
+            "assemblies with no request handlers must not emit the sending-request log delegate")
+            .And.NotContain("__logRequestHandledSuccessfully",
+                "assemblies with no request handlers must not emit the request-handled log delegate");
+        mediator.Should().Contain("SkipEnabledCheck = true",
+            "generated LoggerMessage delegates must skip redundant enabled checks");
 
         AssertGeneratedOutputCompiles(updatedCompilation);
     }
