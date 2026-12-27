@@ -63,7 +63,8 @@ zero-allocation synchronous fast path depends on forwarding the handler's
 
 ```csharp
 // Generated AddGeneratedHandlers() registers the real mediator:
-services.AddScoped<IMediator, SourceGeneratedMediator>();
+// Scoped for Transient (default) and Scoped lifetimes; Singleton for Singleton lifetime.
+services.AddScoped<IMediator, SourceGeneratedMediator>(); // or AddSingleton when opted in
 
 // AddMediatorLite() registers only a diagnostic fallback:
 services.TryAddScoped<IMediator, ThrowingMediator>();
@@ -71,11 +72,14 @@ services.TryAddScoped<IMediator, ThrowingMediator>();
 
 - `AddMediatorLite()` stays argument-free. No overloads. No
   `Action<MediatorOptions>`. No assembly-scanning overload.
-- The generated mediator is **Scoped** (it captures the resolving scope's
-  `IServiceProvider` so scoped handler dependencies resolve correctly). The
-  fallback uses `TryAddScoped`, so the call order of `AddGeneratedHandlers()`
-  and `AddMediatorLite()` does not matter — the generated registration always
-  wins resolution.
+- The generated mediator is **Scoped** for `MediatorLifetime.Transient`
+  *(default)* and `MediatorLifetime.Scoped` (it captures the resolving scope's
+  `IServiceProvider` so scoped handler dependencies resolve correctly and
+  `ValidateScopes` catches `Singleton` → `IMediator` captive dependencies), and
+  **Singleton** for `MediatorLifetime.Singleton`. The fallback uses
+  `TryAddScoped`, so the call order of `AddGeneratedHandlers()` and
+  `AddMediatorLite()` does not matter — the generated registration always wins
+  resolution.
 - `AddMediatorLite()` is optional; it exists so a missing source generator
   surfaces as a clear `InvalidOperationException` (from `ThrowingMediator`)
   instead of a service-resolution failure.
