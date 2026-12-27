@@ -89,11 +89,75 @@ services
 - All `IRequestHandler<,>` implementations
 - All `INotificationHandler<>` implementations
 - All `IPipelineBehavior<,>` implementations (ordered by `[BehaviorOrder]`)
-- The source-generated `IMediator` implementation (scoped; typed switch dispatch, no reflection, no boxing)
+- The source-generated `IMediator` implementation (`Scoped` for `Transient`/`Scoped` lifetimes, `Singleton` for `Singleton`; typed switch dispatch, no reflection, no boxing)
+
+### Service Lifetimes
+
+By default, MediatorLite registers handlers, notification handlers, validators, and behaviors as `Transient`, and the generated `IMediator` as `Scoped`. You can configure this at compile time via `[assembly: MediatorLifetime(...)]` in the handler assembly:
+
+```csharp
+[assembly: MediatorLite.MediatorLifetime(MediatorLite.MediatorLifetime.Scoped)]
+// or:
+[assembly: MediatorLite.MediatorLifetime(MediatorLite.MediatorLifetime.Singleton)]
+```
+
+| Attribute | Handlers / Notification Handlers / Validators / Behaviors | `SourceGeneratedMediator` |
+|-----------|------------------------------------------------------------|---------------------------|
+| Omitted / `MediatorLifetime.Transient` *(default)* | `Transient` | `Scoped` |
+| `MediatorLifetime.Scoped` | `Scoped` | `Scoped` |
+| `MediatorLifetime.Singleton` | `Singleton` | `Singleton` |
+
+Unrecognized enum values (such as `(MediatorLifetime)99`) report compiler warning `MEDL1006` and fall back to `Transient` (with a `Scoped` mediator).
+
+> ⚠️ **`Singleton` caveat:** All generated request handlers, notification handlers, pipeline behaviors (including `FluentValidationBehavior<,>`, which caches `IEnumerable<IValidator<T>>` in its constructor), and discovered FluentValidation validators must be stateless, thread-safe, and free of scoped dependencies (such as EF Core `DbContext`). Never disable DI's `ValidateScopes` or `ValidateOnBuild` — rely on them in Development and tests to catch captive dependencies.
+
+#### Why `SourceGeneratedMediator` is `Scoped` when handlers are `Transient`
+
+Think of .NET's dependency injection container (`IServiceProvider`) as a **service desk** that builds objects:
+
+- **Root provider** = the **main lobby desk**. Objects created here live for the entire lifetime of the app.
+- **Scope** = a **private meeting room** created for one HTTP request (or one `using var scope = provider.CreateScope()`). Per-request services like an EF Core `DbContext` live here and are disposed when the room closes.
+- **`SourceGeneratedMediator`** = a **receptionist** holding a phone line (`_sp`) to whichever desk created it — either the main lobby or a meeting room. On each `SendAsync` / `PublishAsync`, it calls that desk to resolve handlers and behaviors.
+- **`ValidateScopes = true`** = a **safety guard** (enabled automatically in ASP.NET Core **Development**) that enforces two rules:
+  1. A **Singleton** (lives forever) cannot inject a **Scoped** (per-request) service.
+  2. You cannot resolve a **Scoped** service directly from the **root provider** (main lobby).
+
+**Example A — A `Singleton` background job injects `IMediator`:**
+
+```csharp
+// Lives forever (Singleton)
+public sealed class NightlyCleanupService(IMediator mediator)
+{
+    public async Task RunAsync() => await mediator.SendAsync(new CleanupOrdersCommand());
+}
+
+// Created per call (Transient), but depends on DbContext (Scoped)
+public sealed class CleanupOrdersHandler(AppDbContext db)
+    : IRequestHandler<CleanupOrdersCommand, Unit>
+{ ... }
+```
+
+Because `NightlyCleanupService` is a `Singleton`, DI builds it from the **root provider** — so any `IMediator` injected into it gets wired to the **main lobby**.
+
+- **With `IMediator` registered as `Scoped` (MediatorLite's choice):** `ValidateScopes = true` **blocks this immediately at startup** because a `Singleton` cannot depend on a `Scoped` service. You fix it right away (e.g., inject `IServiceScopeFactory` and create a scope per run).
+- **If `IMediator` were `Transient`:** Startup succeeds silently (a `Singleton` is allowed to depend on a `Transient`). The bug only surfaces **at runtime** when `CleanupOrdersCommand` executes and tries to resolve `AppDbContext` (`Scoped`) from the root provider — or worse, with scope validation off in Production, shares a single `DbContext` across the entire app lifetime.
+
+**Example B — A console app or test resolves `IMediator` from the root provider:**
+
+```csharp
+var rootProvider = services.BuildServiceProvider(validateScopes: true);
+
+// Throws when IMediator is Scoped — must create a scope first:
+using var scope = rootProvider.CreateScope();
+var mediator = scope.ServiceProvider.GetRequiredService<IMediator>();
+await mediator.SendAsync(new PingQuery());
+```
+
+Because `IMediator` is `Scoped`, console apps, background workers, and tests with `ValidateScopes = true` must explicitly create a scope before resolving `IMediator`.
 
 ### Observability (on by default, compile-time opt-out)
 
-Built-in logging and OpenTelemetry tracing are emitted inline by the source generator and are **on by default**. Opt out at compile time with assembly-level attributes:
+Built-in logging and OpenTelemetry tracing are emitted inline by the source generator and are **on by default** (using cached `ILogger<IMediator>`, pre-compiled `LoggerMessage.Define` delegates guarded by `IsEnabled(LogLevel.Debug)`, and `ActivitySource.HasListeners()` checks). Opt out at compile time with assembly-level attributes:
 
 ```csharp
 [assembly: DisableMediatorLogging]   // Generator emits no logging calls
