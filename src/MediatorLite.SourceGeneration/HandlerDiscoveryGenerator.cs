@@ -259,7 +259,7 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
         int error = perType?.ErrorStrategy ?? globals.ErrorStrategy ?? 0;
         return (execution, error);
     }
-    
+
     private static bool IsHandlerCandidate(SyntaxNode node)
     {
         // Classes and (reference-type) records alike can implement handler interfaces;
@@ -1071,7 +1071,7 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
 
         var notificationHandlers = handlers.SelectMany(h =>
             h.NotificationHandlers.Select(n => (Handler: h, Interface: n))).ToList();
-        
+
         var (handlerConcreteLifetime, handlerWithInterfaceLifetime) = Helpers.LifetimeHelpers.ResolveHandlerLifetime(defaults);
         var mediatorLifetime = Helpers.LifetimeHelpers.ResolveMediatorLifetime(defaults);
 
@@ -1159,7 +1159,7 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
                 {
                     sb.AppendLine($"            services.{handlerConcreteLifetime}<{handler.ClassName}>();");
                 }
-                
+
                 // Forward interface registration to the concrete descriptor so Scoped/Singleton
                 // lifetimes resolve the same shared instance via either the interface or concrete type.
                 sb.AppendLine($"            services.Add(new global::Microsoft.Extensions.DependencyInjection.ServiceDescriptor(typeof({iface.InterfaceType}), static sp => sp.GetRequiredService<{handler.ClassName}>(), {handlerWithInterfaceLifetime}));");
