@@ -93,15 +93,15 @@ public enum MediatorLifetime
     /// <summary>
     /// 
     /// </summary>
-    Transient,
+    Transient = 0,
     /// <summary>
     /// 
     /// </summary>
-    Scoped,
+    Scoped = 1,
     /// <summary>
     /// 
     /// </summary>
-    Singleton
+    Singleton = 2
 }
 
 /// <summary>

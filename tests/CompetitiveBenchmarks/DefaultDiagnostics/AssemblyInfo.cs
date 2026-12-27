@@ -1,3 +1,3 @@
 ﻿using MediatorLite;
 
-[assembly: MediatorLifetime(MediatorLifetime.Singleton)]
+[assembly: MediatorLifetime(MediatorLifetime.Transient)]

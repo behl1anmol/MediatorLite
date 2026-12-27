@@ -2,7 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 
-namespace MediatorLite.SourceGeneration;
+namespace MediatorLite.SourceGeneration.Models;
 
 /// <summary>
 /// An immutable array with value (sequence) equality, for use in incremental-generator
