@@ -1,6 +1,5 @@
 using System.Collections;
 using FluentAssertions;
-using MediatorLite.SourceGeneration;
 using MediatorLite.SourceGeneration.Models;
 using Xunit;
 
