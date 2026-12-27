@@ -40,8 +40,9 @@ public static class ServiceCollectionExtensions
     public static IServiceCollection AddMediatorLite(this IServiceCollection services)
     {
         // TryAdd keeps this order-independent with AddGeneratedHandlers(): the generated
-        // registration uses plain AddScoped, and the container resolves the last IMediator
-        // descriptor, so the generated mediator wins regardless of call order.
+        // registration uses plain AddScoped (or AddSingleton when [assembly: MediatorLifetime(Singleton)]
+        // is set), and the container resolves the last IMediator descriptor, so the generated
+        // mediator wins regardless of call order.
         services.TryAddScoped<IMediator, ThrowingMediator>();
         return services;
     }

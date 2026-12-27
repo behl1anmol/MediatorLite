@@ -60,5 +60,23 @@ namespace MediatorLite.Tests.UnitTests
             var attr = new DisableMediatorTracingAttribute();
             Assert.NotNull(attr);
         }
+
+        [Fact]
+        public void MediatorLifetimeAttribute_SetsLifetime()
+        {
+            var attr = new MediatorLifetimeAttribute(MediatorLifetime.Singleton);
+            Assert.Equal(MediatorLifetime.Singleton, attr.Lifetime);
+        }
+
+        [Theory]
+        [InlineData(MediatorLifetime.Transient, 0)]
+        [InlineData(MediatorLifetime.Scoped, 1)]
+        [InlineData(MediatorLifetime.Singleton, 2)]
+        public void MediatorLifetime_HasExplicitValues(MediatorLifetime lifetime, int expectedValue)
+        {
+            // Explicit numeric values keep MediatorLifetime aligned with the generator's
+            // internal RegistrationLifetime mirror.
+            Assert.Equal(expectedValue, (int)lifetime);
+        }
     }
 }
