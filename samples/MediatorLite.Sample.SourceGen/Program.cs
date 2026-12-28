@@ -54,8 +54,13 @@ services.AddGeneratedHandlers();
 // [assembly: DisableMediatorLogging] / [assembly: DisableMediatorTracing].
 services.AddMediatorLite();
 
-// Build the service provider
-var serviceProvider = services.BuildServiceProvider();
+// Build the service provider with scope and build-time validation enabled so any
+// accidental scoped dependency inside a Singleton handler/validator fails fast.
+using var serviceProvider = services.BuildServiceProvider(new ServiceProviderOptions
+{
+    ValidateScopes = true,
+    ValidateOnBuild = true,
+});
 var mediator = serviceProvider.GetRequiredService<IMediator>();
 
 Console.WriteLine("───────────────────────────────────────────────────────────────");

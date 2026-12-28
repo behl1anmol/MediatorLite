@@ -18,9 +18,15 @@ Logging is on by default. To disable it entirely, add this to any `.cs` file in 
 
 When the attribute is present the generator simply omits the logging calls — there is no runtime branch or dead code.
 
+When enabled, the generated `SourceGeneratedMediator` minimizes overhead by:
+- Resolving and caching `ILogger<IMediator>` once in its constructor.
+- Using pre-compiled `LoggerMessage.Define` delegates (`LogDefineOptions { SkipEnabledCheck = true }`) guarded by `_logger.IsEnabled(LogLevel.Debug)` so disabled debug logs avoid formatting and redundant checks.
+- Emitting request vs. notification log delegates only for handler kinds actually present in the assembly.
+- Guarding `ActivitySource.StartActivity(...)` calls with `MediatorActivitySource.Source.HasListeners()`.
+
 ### Controlling the Log Level
 
-Generated code always calls `LogDebug` under the `MediatorLite.IMediator` category. Control verbosity through standard `Microsoft.Extensions.Logging` filters:
+Generated code logs at `LogDebug` under the `MediatorLite.IMediator` category (and `LogError` on unhandled exceptions). Control verbosity through standard `Microsoft.Extensions.Logging` filters:
 
 ```csharp
 services.AddLogging(builder =>

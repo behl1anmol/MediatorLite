@@ -1,7 +1,10 @@
+using System.Reflection;
+using System.Runtime.Loader;
 using FluentAssertions;
 using MediatorLite.SourceGeneration;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace MediatorLite.Tests.UnitTests;
@@ -1118,11 +1121,11 @@ public class SourceGeneratorDriverTests
 
         var generated = string.Join("\n", runResult.GeneratedTrees.Select(t => t.ToString()));
 
-        // One interface registration per implemented interface — both must survive.
+        // One forwarded interface descriptor per implemented interface — both must survive.
         generated.Should().Contain(
-            "services.AddTransient<global::MediatorLite.INotificationHandler<global::App.OrderPlaced>, global::App.AuditHandler>();");
+            "services.Add(new global::Microsoft.Extensions.DependencyInjection.ServiceDescriptor(typeof(global::MediatorLite.INotificationHandler<global::App.OrderPlaced>), static sp => sp.GetRequiredService<global::App.AuditHandler>(), global::Microsoft.Extensions.DependencyInjection.ServiceLifetime.Transient));");
         generated.Should().Contain(
-            "services.AddTransient<global::MediatorLite.INotificationHandler<global::App.OrderShipped>, global::App.AuditHandler>();");
+            "services.Add(new global::Microsoft.Extensions.DependencyInjection.ServiceDescriptor(typeof(global::MediatorLite.INotificationHandler<global::App.OrderShipped>), static sp => sp.GetRequiredService<global::App.AuditHandler>(), global::Microsoft.Extensions.DependencyInjection.ServiceLifetime.Transient));");
 
         // Exactly one concrete registration despite the two interfaces.
         const string concreteRegistration = "services.AddTransient<global::App.AuditHandler>();";
@@ -1131,6 +1134,548 @@ public class SourceGeneratorDriverTests
             "the concrete handler type must be registered once per class, not once per implemented interface");
 
         AssertGeneratedOutputCompiles(updatedCompilation);
+    }
+
+    [Theory]
+    [InlineData(null, "AddTransient", "ServiceLifetime.Transient", "AddScoped")]
+    [InlineData("MediatorLifetime.Transient", "AddTransient", "ServiceLifetime.Transient", "AddScoped")]
+    [InlineData("MediatorLifetime.Scoped", "AddScoped", "ServiceLifetime.Scoped", "AddScoped")]
+    [InlineData("MediatorLifetime.Singleton", "AddSingleton", "ServiceLifetime.Singleton", "AddSingleton")]
+    public void MediatorLifetime_EmitsExpectedHandlerBehaviorValidatorAndMediatorLifetimes(
+        string? lifetimeExpression,
+        string expectedHandlerMethod,
+        string expectedServiceLifetime,
+        string expectedMediatorMethod)
+    {
+        var attributeSource = lifetimeExpression is null
+            ? string.Empty
+            : $"[assembly: MediatorLite.MediatorLifetime(MediatorLite.{lifetimeExpression})]";
+
+        const string appSource = """
+            using FluentValidation;
+            using MediatorLite;
+
+            namespace LifetimeTests;
+
+            public sealed record SampleQuery(int Id) : IRequest<int>;
+
+            public sealed class SampleQueryHandler : IRequestHandler<SampleQuery, int>
+            {
+                public ValueTask<int> HandleAsync(SampleQuery request, CancellationToken cancellationToken = default)
+                    => ValueTask.FromResult(request.Id);
+            }
+
+            public sealed class SampleQueryValidator : AbstractValidator<SampleQuery>
+            {
+                public SampleQueryValidator() => RuleFor(x => x.Id).GreaterThan(0);
+            }
+
+            public sealed class SampleBehavior<TRequest, TResponse> : IPipelineBehavior<TRequest, TResponse>
+                where TRequest : IRequest<TResponse>
+            {
+                public ValueTask<TResponse> HandleAsync(
+                    TRequest request,
+                    RequestHandlerDelegate<TResponse> next,
+                    CancellationToken cancellationToken = default)
+                    => next();
+            }
+
+            public sealed record SampleEvent(int Id) : INotification;
+
+            public sealed class SampleEventHandler : INotificationHandler<SampleEvent>
+            {
+                public ValueTask HandleAsync(SampleEvent notification, CancellationToken cancellationToken = default)
+                    => ValueTask.CompletedTask;
+            }
+            """;
+
+        MetadataReference[] extraRefs =
+        [
+            MetadataReference.CreateFromFile(typeof(global::FluentValidation.IValidator<>).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(global::MediatorLite.FluentValidation.FluentValidationBehavior<,>).Assembly.Location),
+        ];
+
+        var sources = string.IsNullOrEmpty(attributeSource)
+            ? new[] { appSource }
+            : new[] { attributeSource, appSource };
+
+        var compilation = CreateCompilation(sources, extraRefs);
+        var driver = CSharpGeneratorDriver.Create(new HandlerDiscoveryGenerator());
+        var ranDriver = driver.RunGeneratorsAndUpdateCompilation(compilation, out var updatedCompilation, out _);
+        var runResult = ranDriver.GetRunResult();
+
+        runResult.Diagnostics.Should().NotContain(d => d.Id == "MEDL1006");
+
+        var registration = runResult.GeneratedTrees
+            .Select(t => t.ToString())
+            .Single(t => t.Contains("class MediatorLiteRegistration"));
+
+        registration.Should().Contain(
+            $"services.{expectedMediatorMethod}<global::MediatorLite.IMediator, SourceGeneratedMediator>();");
+        registration.Should().Contain(
+            $"services.{expectedHandlerMethod}<global::MediatorLite.IRequestHandler<global::LifetimeTests.SampleQuery, int>, global::LifetimeTests.SampleQueryHandler>();");
+        registration.Should().Contain(
+            $"services.{expectedHandlerMethod}<global::LifetimeTests.SampleEventHandler>();");
+        registration.Should().Contain(
+            $"static sp => sp.GetRequiredService<global::LifetimeTests.SampleEventHandler>(), global::Microsoft.Extensions.DependencyInjection.{expectedServiceLifetime}));");
+        registration.Should().Contain(
+            $"services.{expectedHandlerMethod}<global::FluentValidation.IValidator<global::LifetimeTests.SampleQuery>, global::LifetimeTests.SampleQueryValidator>();");
+        registration.Should().Contain(
+            $"services.{expectedHandlerMethod}<global::MediatorLite.FluentValidation.FluentValidationBehavior<global::LifetimeTests.SampleQuery, int>>();");
+        registration.Should().Contain(
+            $"services.{expectedHandlerMethod}<global::LifetimeTests.SampleBehavior<global::LifetimeTests.SampleQuery, int>>();");
+
+        AssertGeneratedOutputCompiles(updatedCompilation);
+    }
+
+    [Fact]
+    public void ForeignMediatorLifetimeAttribute_IsIgnored()
+    {
+        const string source = """
+            [assembly: Foreign.MediatorLifetime(2)] // would be Singleton if honored
+
+            namespace Foreign
+            {
+                [AttributeUsage(AttributeTargets.Assembly)]
+                public sealed class MediatorLifetimeAttribute(int lifetime) : Attribute
+                {
+                    public int Lifetime { get; } = lifetime;
+                }
+            }
+            """;
+
+        var (runResult, updatedCompilation) = RunGeneratorAndUpdateCompilation(HandlerSource, source);
+
+        runResult.Diagnostics.Should().NotContain(d => d.Id == "MEDL1006");
+
+        var registration = runResult.GeneratedTrees
+            .Select(t => t.ToString())
+            .Single(t => t.Contains("class MediatorLiteRegistration"));
+
+        registration.Should().Contain(
+            "services.AddTransient<global::MediatorLite.IRequestHandler<global::DriverTests.PingQuery, int>, global::DriverTests.PingQueryHandler>();");
+        registration.Should().Contain(
+            "services.AddScoped<global::MediatorLite.IMediator, SourceGeneratedMediator>();");
+
+        AssertGeneratedOutputCompiles(updatedCompilation);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void InvalidMediatorLifetimeValue_ReportsMedl1006_AndFallsBackToDefaults(bool includeHandler)
+    {
+        const string invalidAttr = "[assembly: MediatorLite.MediatorLifetime((MediatorLite.MediatorLifetime)99)]";
+        var sources = includeHandler ? new[] { invalidAttr, HandlerSource } : new[] { invalidAttr };
+
+        var (runResult, updatedCompilation) = RunGeneratorAndUpdateCompilation(sources);
+
+        runResult.Diagnostics.Should().ContainSingle(d => d.Id == "MEDL1006")
+            .Which.Should().Match<Diagnostic>(d =>
+                d.Severity == DiagnosticSeverity.Warning && d.GetMessage().Contains("99"));
+
+        if (includeHandler)
+        {
+            var registration = runResult.GeneratedTrees
+                .Select(t => t.ToString())
+                .Single(t => t.Contains("class MediatorLiteRegistration"));
+
+            registration.Should().Contain(
+                "services.AddTransient<global::MediatorLite.IRequestHandler<global::DriverTests.PingQuery, int>, global::DriverTests.PingQueryHandler>();");
+            registration.Should().Contain(
+                "services.AddScoped<global::MediatorLite.IMediator, SourceGeneratedMediator>();");
+        }
+
+        AssertGeneratedOutputCompiles(updatedCompilation);
+    }
+
+    [Fact]
+    public void SingletonLifetime_PassesScopeValidation_AndSharesNotificationHandlerInstance()
+    {
+        const string source = """
+            using MediatorLite;
+
+            [assembly: MediatorLifetime(MediatorLifetime.Singleton)]
+
+            namespace RuntimeSingletonTests;
+
+            public sealed record OuterQuery(int Id) : IRequest<int>;
+            public sealed record InnerQuery(int Id) : IRequest<int>;
+            public sealed record SomethingHappened(int Id) : INotification;
+
+            public sealed class OuterQueryHandler(IMediator mediator) : IRequestHandler<OuterQuery, int>
+            {
+                public ValueTask<int> HandleAsync(OuterQuery request, CancellationToken cancellationToken = default)
+                    => mediator.SendAsync(new InnerQuery(request.Id), cancellationToken);
+            }
+
+            public sealed class InnerQueryHandler : IRequestHandler<InnerQuery, int>
+            {
+                public ValueTask<int> HandleAsync(InnerQuery request, CancellationToken cancellationToken = default)
+                    => ValueTask.FromResult(request.Id * 2);
+            }
+
+            public sealed class SharedEventHandler : INotificationHandler<SomethingHappened>
+            {
+                public ValueTask HandleAsync(SomethingHappened notification, CancellationToken cancellationToken = default)
+                    => ValueTask.CompletedTask;
+            }
+            """;
+
+        var (assembly, loadContext) = CompileGeneratedAssembly("RuntimeSingletonTestsAsm", source);
+        try
+        {
+            var services = new ServiceCollection();
+            services.AddLogging();
+            InvokeAddGeneratedHandlers(assembly, services);
+
+            using var provider = services.BuildServiceProvider(new ServiceProviderOptions
+            {
+                ValidateScopes = true,
+                ValidateOnBuild = true,
+            });
+
+            var mediatorDescriptor = services.Last(d => d.ServiceType == typeof(IMediator));
+            mediatorDescriptor.Lifetime.Should().Be(ServiceLifetime.Singleton);
+
+            var concreteType = assembly.GetType("RuntimeSingletonTests.SharedEventHandler")!;
+            var eventType = assembly.GetType("RuntimeSingletonTests.SomethingHappened")!;
+            var handlerInterfaceType = typeof(INotificationHandler<>).MakeGenericType(eventType);
+
+            using var scope1 = provider.CreateScope();
+            using var scope2 = provider.CreateScope();
+
+            var fromConcrete1 = scope1.ServiceProvider.GetRequiredService(concreteType);
+            var fromInterface1 = scope1.ServiceProvider.GetServices(handlerInterfaceType).Single();
+            var fromInterface2 = scope2.ServiceProvider.GetServices(handlerInterfaceType).Single();
+
+            ReferenceEquals(fromConcrete1, fromInterface1).Should().BeTrue(
+                "concrete and interface resolutions must share the same Singleton instance");
+            ReferenceEquals(fromInterface1, fromInterface2).Should().BeTrue(
+                "Singleton instances must be shared across scopes");
+        }
+        finally
+        {
+            loadContext.Unload();
+        }
+    }
+
+    [Fact]
+    public void ScopedLifetime_SharesNotificationHandlerWithinScope_AndIsolatesAcrossScopes()
+    {
+        const string source = """
+            using MediatorLite;
+
+            [assembly: MediatorLifetime(MediatorLifetime.Scoped)]
+
+            namespace RuntimeScopedTests;
+
+            public sealed record SomethingHappened(int Id) : INotification;
+
+            public sealed class SharedEventHandler : INotificationHandler<SomethingHappened>
+            {
+                public ValueTask HandleAsync(SomethingHappened notification, CancellationToken cancellationToken = default)
+                    => ValueTask.CompletedTask;
+            }
+            """;
+
+        var (assembly, loadContext) = CompileGeneratedAssembly("RuntimeScopedTestsAsm", source);
+        try
+        {
+            var services = new ServiceCollection();
+            services.AddLogging();
+            InvokeAddGeneratedHandlers(assembly, services);
+
+            using var provider = services.BuildServiceProvider(new ServiceProviderOptions
+            {
+                ValidateScopes = true,
+                ValidateOnBuild = true,
+            });
+
+            var mediatorDescriptor = services.Last(d => d.ServiceType == typeof(IMediator));
+            mediatorDescriptor.Lifetime.Should().Be(ServiceLifetime.Scoped);
+
+            var concreteType = assembly.GetType("RuntimeScopedTests.SharedEventHandler")!;
+            var eventType = assembly.GetType("RuntimeScopedTests.SomethingHappened")!;
+            var handlerInterfaceType = typeof(INotificationHandler<>).MakeGenericType(eventType);
+
+            using var scope1 = provider.CreateScope();
+            using var scope2 = provider.CreateScope();
+
+            var fromConcrete1 = scope1.ServiceProvider.GetRequiredService(concreteType);
+            var fromInterface1 = scope1.ServiceProvider.GetServices(handlerInterfaceType).Single();
+            var fromConcrete2 = scope2.ServiceProvider.GetRequiredService(concreteType);
+
+            ReferenceEquals(fromConcrete1, fromInterface1).Should().BeTrue(
+                "concrete and interface resolutions must share the same Scoped instance within a scope");
+            ReferenceEquals(fromConcrete1, fromConcrete2).Should().BeFalse(
+                "Scoped instances must be isolated across scopes");
+        }
+        finally
+        {
+            loadContext.Unload();
+        }
+    }
+
+    [Fact]
+    public void DefaultLifetime_RegistersMediatorAsScoped_AndRejectsRootResolutionWhenValidateScopesEnabled()
+    {
+        var (assembly, loadContext) = CompileGeneratedAssembly("RuntimeDefaultTestsAsm", HandlerSource);
+        try
+        {
+            var services = new ServiceCollection();
+            services.AddLogging();
+            InvokeAddGeneratedHandlers(assembly, services);
+
+            using var provider = services.BuildServiceProvider(new ServiceProviderOptions
+            {
+                ValidateScopes = true,
+                ValidateOnBuild = true,
+            });
+
+            var mediatorDescriptor = services.Last(d => d.ServiceType == typeof(IMediator));
+            mediatorDescriptor.Lifetime.Should().Be(ServiceLifetime.Scoped);
+
+            var act = () => provider.GetRequiredService<IMediator>();
+            act.Should().Throw<InvalidOperationException>(
+                "a Scoped mediator must not be resolved directly from the root provider when ValidateScopes is true");
+
+            using var scope = provider.CreateScope();
+            scope.ServiceProvider.GetRequiredService<IMediator>().Should().NotBeNull();
+        }
+        finally
+        {
+            loadContext.Unload();
+        }
+    }
+
+    [Theory]
+    [InlineData("MediatorLifetime.Scoped", false)]
+    [InlineData("MediatorLifetime.Singleton", true)]
+    public void MultiInterfaceNotificationHandler_SharesInstanceAcrossInterfacesAndConcrete(
+        string lifetimeExpression,
+        bool sharedAcrossScopes)
+    {
+        var source = $$"""
+            using MediatorLite;
+
+            [assembly: MediatorLifetime({{lifetimeExpression}})]
+
+            namespace RuntimeMultiNotifTests;
+
+            public sealed record EventA(int Id) : INotification;
+            public sealed record EventB(int Id) : INotification;
+
+            public sealed class MultiEventHandler : INotificationHandler<EventA>, INotificationHandler<EventB>
+            {
+                public ValueTask HandleAsync(EventA notification, CancellationToken cancellationToken = default)
+                    => ValueTask.CompletedTask;
+
+                public ValueTask HandleAsync(EventB notification, CancellationToken cancellationToken = default)
+                    => ValueTask.CompletedTask;
+            }
+            """;
+
+        var asmName = $"RuntimeMultiNotifTests_{lifetimeExpression.Replace('.', '_')}";
+        var (assembly, loadContext) = CompileGeneratedAssembly(asmName, source);
+        try
+        {
+            var services = new ServiceCollection();
+            services.AddLogging();
+            InvokeAddGeneratedHandlers(assembly, services);
+
+            using var provider = services.BuildServiceProvider(new ServiceProviderOptions
+            {
+                ValidateScopes = true,
+                ValidateOnBuild = true,
+            });
+
+            var concreteType = assembly.GetType("RuntimeMultiNotifTests.MultiEventHandler")!;
+            var eventAType = assembly.GetType("RuntimeMultiNotifTests.EventA")!;
+            var eventBType = assembly.GetType("RuntimeMultiNotifTests.EventB")!;
+            var ifaceA = typeof(INotificationHandler<>).MakeGenericType(eventAType);
+            var ifaceB = typeof(INotificationHandler<>).MakeGenericType(eventBType);
+
+            using var scope1 = provider.CreateScope();
+            using var scope2 = provider.CreateScope();
+
+            var fromConcrete1 = scope1.ServiceProvider.GetRequiredService(concreteType);
+            var fromA1 = scope1.ServiceProvider.GetServices(ifaceA).Single();
+            var fromB1 = scope1.ServiceProvider.GetServices(ifaceB).Single();
+            var fromA2 = scope2.ServiceProvider.GetServices(ifaceA).Single();
+
+            ReferenceEquals(fromConcrete1, fromA1).Should().BeTrue(
+                "EventA interface and concrete resolutions must share the same instance within a scope");
+            ReferenceEquals(fromA1, fromB1).Should().BeTrue(
+                "EventA and EventB interface resolutions must share the same instance within a scope");
+            ReferenceEquals(fromA1, fromA2).Should().Be(sharedAcrossScopes,
+                sharedAcrossScopes
+                    ? "Singleton instances must be shared across scopes"
+                    : "Scoped instances must be isolated across scopes");
+        }
+        finally
+        {
+            loadContext.Unload();
+        }
+    }
+
+    [Theory]
+    [InlineData("MediatorLifetime.Scoped", ServiceLifetime.Scoped)]
+    [InlineData("MediatorLifetime.Singleton", ServiceLifetime.Singleton)]
+    public void FluentValidationBehavior_ResolvesWithExpectedLifetime_AndPassesScopeValidation(
+        string lifetimeExpression,
+        ServiceLifetime expectedLifetime)
+    {
+        var source = $$"""
+            using FluentValidation;
+            using MediatorLite;
+
+            [assembly: MediatorLifetime({{lifetimeExpression}})]
+
+            namespace RuntimeValidationTests;
+
+            public sealed record ValidatedQuery(int Id) : IRequest<int>;
+
+            public sealed class ValidatedQueryHandler : IRequestHandler<ValidatedQuery, int>
+            {
+                public ValueTask<int> HandleAsync(ValidatedQuery request, CancellationToken cancellationToken = default)
+                    => ValueTask.FromResult(request.Id);
+            }
+
+            public sealed class ValidatedQueryValidator : AbstractValidator<ValidatedQuery>
+            {
+                public ValidatedQueryValidator() => RuleFor(x => x.Id).GreaterThan(0);
+            }
+            """;
+
+        MetadataReference[] extraRefs =
+        [
+            MetadataReference.CreateFromFile(typeof(global::FluentValidation.IValidator<>).Assembly.Location),
+            MetadataReference.CreateFromFile(typeof(global::MediatorLite.FluentValidation.FluentValidationBehavior<,>).Assembly.Location),
+        ];
+
+        var asmName = $"RuntimeValidationTests_{lifetimeExpression.Replace('.', '_')}";
+        var (assembly, loadContext) = CompileGeneratedAssembly(asmName, [source], extraRefs);
+        try
+        {
+            var services = new ServiceCollection();
+            services.AddLogging();
+            InvokeAddGeneratedHandlers(assembly, services);
+
+            using var provider = services.BuildServiceProvider(new ServiceProviderOptions
+            {
+                ValidateScopes = true,
+                ValidateOnBuild = true,
+            });
+
+            var queryType = assembly.GetType("RuntimeValidationTests.ValidatedQuery")!;
+            var behaviorType = typeof(global::MediatorLite.FluentValidation.FluentValidationBehavior<,>)
+                .MakeGenericType(queryType, typeof(int));
+            var validatorInterfaceType = typeof(global::FluentValidation.IValidator<>).MakeGenericType(queryType);
+
+            services.Last(d => d.ServiceType == behaviorType).Lifetime.Should().Be(expectedLifetime);
+            services.Last(d => d.ServiceType == validatorInterfaceType).Lifetime.Should().Be(expectedLifetime);
+
+            using var scope = provider.CreateScope();
+            scope.ServiceProvider.GetRequiredService(behaviorType).Should().NotBeNull();
+            scope.ServiceProvider.GetRequiredService(validatorInterfaceType).Should().NotBeNull();
+        }
+        finally
+        {
+            loadContext.Unload();
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SingletonLifetime_AddGeneratedHandlersAndAddMediatorLite_IsOrderIndependent(
+        bool generatedFirst)
+    {
+        const string source = """
+            using MediatorLite;
+
+            [assembly: MediatorLifetime(MediatorLifetime.Singleton)]
+
+            namespace RuntimeOrderTests;
+
+            public sealed record Ping(int Value) : IRequest<int>;
+
+            public sealed class PingHandler : IRequestHandler<Ping, int>
+            {
+                public ValueTask<int> HandleAsync(Ping request, CancellationToken cancellationToken = default)
+                    => ValueTask.FromResult(request.Value);
+            }
+            """;
+
+        var asmName = generatedFirst ? "RuntimeOrderTests_GenFirst" : "RuntimeOrderTests_CoreFirst";
+        var (assembly, loadContext) = CompileGeneratedAssembly(asmName, source);
+        try
+        {
+            var services = new ServiceCollection();
+            services.AddLogging();
+
+            if (generatedFirst)
+            {
+                InvokeAddGeneratedHandlers(assembly, services);
+                services.AddMediatorLite();
+            }
+            else
+            {
+                services.AddMediatorLite();
+                InvokeAddGeneratedHandlers(assembly, services);
+            }
+
+            using var provider = services.BuildServiceProvider(new ServiceProviderOptions
+            {
+                ValidateScopes = true,
+                ValidateOnBuild = true,
+            });
+
+            var mediator = provider.GetRequiredService<IMediator>();
+            mediator.GetType().FullName.Should().Be("MediatorLite.Generated.SourceGeneratedMediator");
+            services.Last(d => d.ServiceType == typeof(IMediator)).Lifetime.Should().Be(ServiceLifetime.Singleton);
+        }
+        finally
+        {
+            loadContext.Unload();
+        }
+    }
+
+    private static (Assembly Assembly, AssemblyLoadContext LoadContext) CompileGeneratedAssembly(
+        string assemblyName,
+        params string[] sources)
+        => CompileGeneratedAssembly(assemblyName, sources, extraReferences: []);
+
+    private static (Assembly Assembly, AssemblyLoadContext LoadContext) CompileGeneratedAssembly(
+        string assemblyName,
+        string[] sources,
+        MetadataReference[] extraReferences)
+    {
+        var compilation = CreateCompilation(sources, extraReferences).WithAssemblyName(assemblyName);
+        var driver = CSharpGeneratorDriver.Create(new HandlerDiscoveryGenerator());
+        driver.RunGeneratorsAndUpdateCompilation(compilation, out var updatedCompilation, out _);
+        AssertGeneratedOutputCompiles(updatedCompilation);
+
+        using var stream = new MemoryStream();
+        var emitResult = updatedCompilation.Emit(stream);
+        emitResult.Success.Should().BeTrue(
+            "the generated test assembly must emit cleanly, but got: {0}",
+            string.Join("; ", emitResult.Diagnostics.Select(d => d.ToString())));
+
+        stream.Position = 0;
+        var loadContext = new AssemblyLoadContext(assemblyName, isCollectible: true);
+        var assembly = loadContext.LoadFromStream(stream);
+        return (assembly, loadContext);
+    }
+
+    private static void InvokeAddGeneratedHandlers(Assembly assembly, IServiceCollection services)
+    {
+        var regType = assembly.GetType("MediatorLite.Generated.MediatorLiteRegistration");
+        regType.Should().NotBeNull("the generated MediatorLiteRegistration type must exist");
+        var method = regType!.GetMethod("AddGeneratedHandlers", [typeof(IServiceCollection)]);
+        method.Should().NotBeNull("AddGeneratedHandlers(IServiceCollection) must exist");
+        method!.Invoke(null, [services]);
     }
 
     private static (GeneratorDriverRunResult RunResult, Compilation Compilation) RunGenerator(params string[] sources)

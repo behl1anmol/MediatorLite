@@ -8,6 +8,7 @@ using System.Collections.Immutable;
 using System.Linq;
 using System.Text;
 using System.Threading;
+using MediatorLite.SourceGeneration.Models;
 
 namespace MediatorLite.SourceGeneration;
 
@@ -114,6 +115,23 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    /// <summary>
+    /// Reported when <c>[assembly: MediatorLifetime(...)]</c> carries an unrecognized enum value
+    /// (for example, an invalid integer cast such as <c>(MediatorLifetime)99</c>). The generator
+    /// falls back to <c>Transient</c> handlers (with a <c>Scoped</c> mediator) so code still
+    /// builds, and surfaces this warning so the invalid configuration does not go unnoticed.
+    /// </summary>
+    private static readonly DiagnosticDescriptor InvalidMediatorLifetime = new(
+        id: "MEDL1006",
+        title: "Unrecognized MediatorLifetime value",
+        messageFormat: "Assembly attribute [MediatorLifetime] specifies an unrecognized lifetime value "
+            + "({0}). Falling back to Transient for handlers, behaviors, and validators, and Scoped "
+            + "for SourceGeneratedMediator. Use MediatorLifetime.Transient (0), "
+            + "MediatorLifetime.Scoped (1), or MediatorLifetime.Singleton (2).",
+        category: "MediatorLite.Configuration",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
         // Find all class declarations that might be handlers
@@ -182,8 +200,10 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
            && attrClass.ContainingNamespace?.ToDisplayString() == "MediatorLite";
 
     /// <summary>
-    /// Reads assembly-level defaults for notification strategies from
-    /// <see cref="DefaultNotificationExecutionAttribute"/> and <see cref="DefaultNotificationErrorAttribute"/>.
+    /// Reads assembly-level defaults for notification strategies, observability opt-outs, and
+    /// service lifetimes from <see cref="DefaultNotificationExecutionAttribute"/>,
+    /// <see cref="DefaultNotificationErrorAttribute"/>, <see cref="DisableMediatorLoggingAttribute"/>,
+    /// <see cref="DisableMediatorTracingAttribute"/>, and <see cref="MediatorLifetimeAttribute"/>.
     /// </summary>
     private static AssemblyDefaults GetAssemblyDefaults(Compilation compilation)
     {
@@ -191,6 +211,7 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
         int? error = null;
         bool loggingDisabled = false;
         bool tracingDisabled = false;
+        RegistrationLifetime lifetime = RegistrationLifetime.Transient;
 
         foreach (var attr in compilation.Assembly.GetAttributes())
         {
@@ -214,9 +235,15 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
             {
                 tracingDisabled = true;
             }
+            else if (IsMediatorLiteAttribute(attr, "MediatorLifetimeAttribute")
+                && attr.ConstructorArguments.Length > 0
+                && attr.ConstructorArguments[0].Value is int lt)
+            {
+                lifetime = (RegistrationLifetime)lt;
+            }
         }
 
-        return new AssemblyDefaults(execution, error, loggingDisabled, tracingDisabled);
+        return new AssemblyDefaults(execution, error, loggingDisabled, tracingDisabled, lifetime);
     }
 
     /// <summary>
@@ -729,6 +756,19 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
 
         validHandlers = validHandlers.Where(h => !h.HasUnsupportedGenericShape).ToList();
 
+        // Surface unrecognized [assembly: MediatorLifetime(...)] values (e.g. invalid int casts)
+        // before the empty-handler early return so the warning is reported even with no handlers.
+        if (assemblyDefaults.AssemblyLifetime is not (
+            RegistrationLifetime.Transient
+            or RegistrationLifetime.Scoped
+            or RegistrationLifetime.Singleton))
+        {
+            context.ReportDiagnostic(Diagnostic.Create(
+                InvalidMediatorLifetime,
+                Location.None,
+                (int)assemblyDefaults.AssemblyLifetime));
+        }
+
         if (validHandlers.Count == 0)
         {
             GenerateEmptyRegistration(context);
@@ -790,7 +830,7 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
                 InterfaceType: $"global::MediatorLite.IPipelineBehavior<{requestType}, {responseType}>"));
         }
 
-        GenerateRegistrationCode(context, validHandlers, expandedBehaviors, validValidators, requestTypesWithValidation);
+        GenerateRegistrationCode(context, validHandlers, expandedBehaviors, validValidators, requestTypesWithValidation, assemblyDefaults);
         GenerateSourceGeneratedMediator(context, validHandlers, validNotifications, validBehaviors, expandedBehaviors, assemblyDefaults);
     }
 
@@ -1023,13 +1063,17 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
         List<HandlerInfo> handlers,
         List<ExpandedBehaviorInfo> expandedBehaviors,
         List<ValidatorInfo> validators,
-        List<(string RequestType, string ResponseType)> requestTypesWithValidation)
+        List<(string RequestType, string ResponseType)> requestTypesWithValidation,
+        AssemblyDefaults defaults)
     {
         var requestHandlers = handlers.SelectMany(h =>
             h.RequestHandlers.Select(r => (Handler: h, Interface: r))).ToList();
 
         var notificationHandlers = handlers.SelectMany(h =>
             h.NotificationHandlers.Select(n => (Handler: h, Interface: n))).ToList();
+
+        var (handlerConcreteLifetime, handlerWithInterfaceLifetime) = Helpers.LifetimeHelpers.ResolveHandlerLifetime(defaults);
+        var mediatorLifetime = Helpers.LifetimeHelpers.ResolveMediatorLifetime(defaults);
 
         var sb = new StringBuilder();
         sb.AppendLine("// <auto-generated />");
@@ -1063,9 +1107,9 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
         sb.AppendLine("            AddGeneratedBehaviors(services);");
         sb.AppendLine();
         sb.AppendLine("            // Register the source-generated mediator for zero-reflection dispatch.");
-        sb.AppendLine("            // Scoped: the mediator captures the resolving scope's IServiceProvider so");
-        sb.AppendLine("            // handlers and behaviors resolve with correct scoped lifetimes.");
-        sb.AppendLine("            services.AddScoped<global::MediatorLite.IMediator, SourceGeneratedMediator>();");
+        sb.AppendLine("            // Scoped for Transient/Scoped lifetimes (so ValidateScopes catches Singleton -> IMediator");
+        sb.AppendLine("            // captive dependencies); Singleton when [assembly: MediatorLifetime(Singleton)] is set.");
+        sb.AppendLine($"            services.{mediatorLifetime}<global::MediatorLite.IMediator, SourceGeneratedMediator>();");
         sb.AppendLine();
         sb.AppendLine("            return services;");
         sb.AppendLine("        }");
@@ -1084,7 +1128,7 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
         {
             foreach (var (handler, iface) in requestHandlers)
             {
-                sb.AppendLine($"            services.AddTransient<{iface.InterfaceType}, {handler.ClassName}>();");
+                sb.AppendLine($"            services.{handlerConcreteLifetime}<{iface.InterfaceType}, {handler.ClassName}>();");
             }
         }
 
@@ -1106,17 +1150,19 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
             var emittedConcrete = new HashSet<string>(StringComparer.Ordinal);
             foreach (var (handler, iface) in notificationHandlers)
             {
-                // Register by interface for standard DI resolution
-                sb.AppendLine($"            services.AddTransient<{iface.InterfaceType}, {handler.ClassName}>();");
-                // Also register concrete type for unrolled pipeline resolution.
+                // Register concrete type for unrolled pipeline resolution.
                 // Emitted once per distinct handler class: a handler implementing
                 // multiple INotificationHandler<> interfaces appears once per interface
                 // here, and a duplicate concrete registration would add a duplicate
                 // ServiceDescriptor.
                 if (emittedConcrete.Add(handler.ClassName))
                 {
-                    sb.AppendLine($"            services.AddTransient<{handler.ClassName}>();");
+                    sb.AppendLine($"            services.{handlerConcreteLifetime}<{handler.ClassName}>();");
                 }
+
+                // Forward interface registration to the concrete descriptor so Scoped/Singleton
+                // lifetimes resolve the same shared instance via either the interface or concrete type.
+                sb.AppendLine($"            services.Add(new global::Microsoft.Extensions.DependencyInjection.ServiceDescriptor(typeof({iface.InterfaceType}), static sp => sp.GetRequiredService<{handler.ClassName}>(), {handlerWithInterfaceLifetime}));");
             }
         }
 
@@ -1147,7 +1193,7 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
 
         foreach (var (className, interfaceType, _) in validatorRegistrations)
         {
-            sb.AppendLine($"            services.AddTransient<{interfaceType}, {className}>();");
+            sb.AppendLine($"            services.{handlerConcreteLifetime}<{interfaceType}, {className}>();");
         }
 
         sb.AppendLine("            return services;");
@@ -1171,7 +1217,7 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
             sb.AppendLine("            // Validation behaviors (registered first to ensure validation runs before other behaviors)");
             foreach (var (requestType, responseType) in requestTypesWithValidation)
             {
-                sb.AppendLine($"            services.AddTransient<global::MediatorLite.FluentValidation.FluentValidationBehavior<{requestType}, {responseType}>>();");
+                sb.AppendLine($"            services.{handlerConcreteLifetime}<global::MediatorLite.FluentValidation.FluentValidationBehavior<{requestType}, {responseType}>>();");
             }
             sb.AppendLine();
         }
@@ -1188,7 +1234,7 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
                 foreach (var behavior in nonValidationBehaviors)
                 {
                     // Register by concrete type for individual resolution in unrolled pipeline
-                    sb.AppendLine($"            services.AddTransient<{behavior.BehaviorTypeName}>();");
+                    sb.AppendLine($"            services.{handlerConcreteLifetime}<{behavior.BehaviorTypeName}>();");
                 }
             }
         }
@@ -1362,7 +1408,7 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
             }
         }
         sb.AppendLine();
-        sb.AppendLine("        /// <summary>Creates the mediator bound to the resolving scope's service provider.</summary>");
+        sb.AppendLine("        /// <summary>Creates the mediator bound to the resolving service provider (scope provider for Scoped, root provider for Singleton).</summary>");
         sb.AppendLine("        public SourceGeneratedMediator(IServiceProvider serviceProvider)");
         sb.AppendLine("        {");
         sb.AppendLine("            _sp = serviceProvider;");
@@ -2033,71 +2079,3 @@ public sealed class HandlerDiscoveryGenerator : IIncrementalGenerator
         return lastDot >= 0 ? name.Substring(lastDot + 1) : name;
     }
 }
-
-// Pipeline model records. All collection members use EquatableArray<T> (value equality):
-// List<T> members would compare by reference and permanently defeat incremental caching.
-
-internal sealed record HandlerInfo(
-    string ClassName,
-    string Namespace,
-    EquatableArray<HandlerInterfaceInfo> RequestHandlers,
-    EquatableArray<NotificationHandlerInterfaceInfo> NotificationHandlers,
-    bool HasUnsupportedGenericShape = false);
-
-internal sealed record HandlerInterfaceInfo(
-    string InterfaceType,
-    string RequestType,
-    string? ResponseType,
-    EquatableArray<string> BaseTypes = default,
-    bool RequestIsValueType = false,
-    EquatableArray<string> ResponseBaseTypes = default);
-
-internal sealed record NotificationHandlerInterfaceInfo(
-    string InterfaceType,
-    string NotificationType,
-    int? Order,
-    EquatableArray<string> BaseTypes = default,
-    int? ExecutionStrategy = null,
-    int? ErrorStrategy = null);
-
-internal sealed record NotificationTypeInfo(
-    string TypeName,
-    int? ExecutionStrategy,
-    int? ErrorStrategy);
-
-internal readonly record struct AssemblyDefaults(
-    int? ExecutionStrategy,
-    int? ErrorStrategy,
-    bool LoggingDisabled,
-    bool TracingDisabled);
-
-internal sealed record BehaviorInfo(
-    string ClassName,
-    string Namespace,
-    EquatableArray<BehaviorInterfaceInfo> BehaviorInterfaces,
-    bool IsOpenGeneric,
-    int Order = 0,
-    bool HasUnsupportedOpenShape = false,
-    bool RequestMustBeReferenceType = false);
-
-internal sealed record BehaviorInterfaceInfo(
-    string InterfaceType,
-    string? RequestType,
-    string? ResponseType,
-    bool IsOpenGeneric);
-
-internal sealed record ExpandedBehaviorInfo(
-    string BehaviorTypeName,
-    string RequestType,
-    string ResponseType,
-    string InterfaceType,
-    int Order = 0);
-
-internal sealed record ValidatorInfo(
-    string ClassName,
-    string Namespace,
-    EquatableArray<ValidatorTargetInfo> Targets);
-
-internal sealed record ValidatorTargetInfo(
-    string InterfaceType,
-    string RequestType);

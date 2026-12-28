@@ -153,7 +153,7 @@ services
 - All `IPipelineBehavior<,>` implementations (ordered by `[BehaviorOrder]`)
 - The source-generated `IMediator` implementation (typed switch dispatch, no reflection, no boxing)
 
-Built-in logging and tracing are on by default and emitted inline by the source generator. Opt out at compile time with assembly-level attributes:
+Built-in logging and tracing are on by default and emitted inline by the source generator (using cached `ILogger<IMediator>`, pre-compiled `LoggerMessage.Define` delegates guarded by `IsEnabled(LogLevel.Debug)`, and `ActivitySource.HasListeners()` checks). Opt out at compile time with assembly-level attributes:
 
 ```csharp
 // In any .cs file in the consuming assembly:
@@ -161,13 +161,13 @@ Built-in logging and tracing are on by default and emitted inline by the source 
 [assembly: DisableMediatorTracing]   // Generator emits no ActivitySource calls
 ```
 
-The log **level** is controlled through `Microsoft.Extensions.Logging` configuration — generated code calls `LogDebug` under the `MediatorLite.IMediator` category, so filter it like any other logger:
+The log **level** is controlled through `Microsoft.Extensions.Logging` configuration — generated code logs at `Debug` under the `MediatorLite.IMediator` category, so filter it like any other logger:
 
 ```csharp
 services.AddLogging(b => b.AddFilter("MediatorLite.IMediator", LogLevel.Information));
 ```
 
-The generated mediator is registered as `Scoped` — it captures the resolving scope's `IServiceProvider`, so scoped handler dependencies resolve correctly. Handler lifetimes remain controlled by you at DI registration.
+Configure generated DI lifetimes at compile time with `[assembly: MediatorLifetime(...)]` (`Transient` is the default, mapping handlers/behaviors/validators to `Transient` and `IMediator` to `Scoped`; `Scoped` maps all to `Scoped`; `Singleton` maps all to `Singleton`). See [Service Lifetimes](docs/quick-start.md#service-lifetimes) for the full table, why `Transient` keeps `IMediator` as `Scoped`, and `Singleton` safety requirements.
 
 > ⚠️ **v2 Change:** `MediatorOptions`, the `AddMediatorLite(configure)` lambda, and the old `[NotificationOptions]` attribute have been **removed**. Notification execution/error strategies are compile-time only — use `[NotificationExecution]` / `[NotificationError]` on notification types, or `[assembly: DefaultNotificationExecution]` / `[assembly: DefaultNotificationError]` for an assembly-wide default.
 

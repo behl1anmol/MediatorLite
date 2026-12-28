@@ -10,8 +10,8 @@
 - There is no reflection fallback; without the generator, dispatch throws via the internal `ThrowingMediator` with setup guidance.
 
 ## Important patterns
-- DI registration lives in `src/MediatorLite/Configuration/ServiceCollectionExtensions.cs`. `AddMediatorLite()` takes no arguments; the generated mediator is registered as `Scoped` (it captures the resolving scope's `IServiceProvider`).
-- Public attributes are in `src/MediatorLite.Abstractions/Abstractions/Attributes.cs`.
+- DI registration lives in `src/MediatorLite/Configuration/ServiceCollectionExtensions.cs`. `AddMediatorLite()` takes no arguments; service lifetimes are configured at compile time via `[assembly: MediatorLifetime(...)]` (default `Transient` → `Transient` handlers/behaviors/validators and `Scoped` mediator; `Scoped` → all `Scoped`; `Singleton` → all `Singleton`).
+- Public attributes are in `src/MediatorLite.Abstractions/Abstractions/Attributes.cs` (including `MediatorLifetimeAttribute`).
 - Source-generation entry point is `src/MediatorLite.SourceGeneration/HandlerDiscoveryGenerator.cs`; generated diagnostics surface as `MediatorLite.Generated.MediatorLiteRegistration`.
 - `MediatorLiteRegistration` exposes `AddGeneratedHandlers()`, the granular `AddGeneratedRequestHandlers()` / `AddGeneratedNotificationHandlers()` / `AddGeneratedValidators()` / `AddGeneratedBehaviors()` methods, and diagnostic counts (`RequestHandlerCount`, `NotificationHandlerCount`, `BehaviorCount`, `ValidatorCount`).
 - Behaviors execute in `[BehaviorOrder]` order; lower values run first, and validation behaviors are emitted before other behaviors for validated request types.
@@ -20,8 +20,8 @@
 
 ## Validation and observability
 - Validation lives in `src/MediatorLite/Validation/Validation.cs`; source-gen registration auto-discovers custom `IValidator<T>` implementations, registers `ValidationBehavior<,>`, and adds `DataAnnotationsValidator<T>` for annotated request types.
-- Built-in logging and tracing are **on by default** and emitted inline by the generator into each `Send_*` / `Publish_*` method. Opt out at compile time via `[assembly: DisableMediatorLogging]` / `[assembly: DisableMediatorTracing]` (both no-arg attributes in the `MediatorLite` namespace). The generator simply omits the corresponding calls when the attributes are present.
-- Log level is controlled through standard `Microsoft.Extensions.Logging` configuration (e.g. `AddFilter("MediatorLite.IMediator", LogLevel.X)` or `appsettings.json`). Generated code always calls `LogDebug`.
+- Built-in logging and tracing are **on by default** and emitted inline by the generator into each `Send_*` / `Publish_*` method. Generated code caches `ILogger<IMediator>` in the constructor, uses pre-compiled `LoggerMessage.Define` delegates (`LogDefineOptions { SkipEnabledCheck = true }`) guarded by `_logger.IsEnabled(LogLevel.Debug)` and emitted only for handler kinds present in the assembly, and guards `StartActivity` with `MediatorActivitySource.Source.HasListeners()`. Opt out at compile time via `[assembly: DisableMediatorLogging]` / `[assembly: DisableMediatorTracing]` (both no-arg attributes in the `MediatorLite` namespace).
+- Log level is controlled through standard `Microsoft.Extensions.Logging` configuration (e.g. `AddFilter("MediatorLite.IMediator", LogLevel.X)` or `appsettings.json`). Generated code always logs at `LogDebug`.
 - The deleted `MediatorLoggingAttribute` (per-class `Enabled` / `IncludePayload` / `LogLevel`) was never consumed and is no longer part of the public surface.
 - Observability tags and OpenTelemetry setup are documented in `docs/observability.md`.
 
