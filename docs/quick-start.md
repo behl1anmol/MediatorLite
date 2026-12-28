@@ -111,6 +111,23 @@ Unrecognized enum values (such as `(MediatorLifetime)99`) report compiler warnin
 
 > ⚠️ **`Singleton` caveat:** All generated request handlers, notification handlers, pipeline behaviors (including `FluentValidationBehavior<,>`, which caches `IEnumerable<IValidator<T>>` in its constructor), and discovered FluentValidation validators must be stateless, thread-safe, and free of scoped dependencies (such as EF Core `DbContext`). Never disable DI's `ValidateScopes` or `ValidateOnBuild` — rely on them in Development and tests to catch captive dependencies.
 
+> ℹ️ **Disposable notification handlers:** Because each `INotificationHandler<T>` registration forwards to its concrete handler descriptor via a factory lambda, `Microsoft.Extensions.DependencyInjection` may track the same instance more than once and invoke `Dispose()` / `DisposeAsync()` multiple times when a scope (or the root provider) is disposed. Following [Microsoft's `IDisposable` guidelines](https://learn.microsoft.com/en-us/dotnet/standard/design-guidelines/dispose-pattern), ensure `Dispose()` / `DisposeAsync()` is idempotent (safe to call more than once):
+>
+> ```csharp
+> public sealed class MyNotificationHandler : INotificationHandler<OrderPlaced>, IDisposable
+> {
+>     private bool _disposed;
+>     private readonly FileStream _stream = ...;
+>
+>     public void Dispose()
+>     {
+>         if (_disposed) return;   // Safe if called more than once
+>         _disposed = true;
+>         _stream.Dispose();
+>     }
+> }
+> ```
+
 #### Why `SourceGeneratedMediator` is `Scoped` when handlers are `Transient`
 
 Think of .NET's dependency injection container (`IServiceProvider`) as a **service desk** that builds objects:

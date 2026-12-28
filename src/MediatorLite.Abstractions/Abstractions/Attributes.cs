@@ -365,6 +365,17 @@ public sealed class DisableMediatorTracingAttribute : Attribute { }
 /// <c>IDbContextFactory&lt;TContext&gt;</c>.
 /// </para>
 /// <para>
+/// <strong>Disposable notification handlers:</strong>
+/// Because each <see cref="INotificationHandler{TNotification}"/> registration forwards to its
+/// concrete handler descriptor via a factory lambda, <c>Microsoft.Extensions.DependencyInjection</c>
+/// may track the same instance more than once and invoke <see cref="IDisposable.Dispose"/> or
+/// <see cref="IAsyncDisposable.DisposeAsync"/> multiple times on scope or root disposal (across
+/// <see cref="MediatorLifetime.Transient"/>, <see cref="MediatorLifetime.Scoped"/>, and
+/// <see cref="MediatorLifetime.Singleton"/>). Following Microsoft's <c>IDisposable</c>
+/// guidelines, implement <c>Dispose()</c> / <c>DisposeAsync()</c> idempotently so repeated calls
+/// are safe no-ops (for example, guard cleanup with a <c>_disposed</c> flag).
+/// </para>
+/// <para>
 /// Unrecognized enum values (for example, an invalid cast such as <c>(MediatorLifetime)99</c>)
 /// report compiler warning <c>MEDL1006</c> and fall back to <see cref="MediatorLifetime.Transient"/>
 /// (with a <c>Scoped</c> mediator).
